@@ -1,0 +1,6 @@
+{
+ "version": "1.6",
+ "file": "PULSER-ECU-App.apk",
+ "sha256": "82e4e6e8d95d87291f7b8553f5a2647614a314fdbe223f07b4e25a03902a5a74",
+ "notes": "Checks for updates by itself."
+}
