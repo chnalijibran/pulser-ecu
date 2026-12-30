@@ -1,6 +1,6 @@
 {
- "version": "2.0",
+ "version": "2.1",
  "file": "PULSER-ECU-App.apk",
- "sha256": "7a586577eb06fcf1b143c04b8e52d54228299f8b49cea30d2507ba9a82ee9b73",
- "notes": "Looks for gearbox temperature and oil pressure on newer Toyotas such as the 2022 Fortuner. Reports no longer contain the chassis number. Shorter scans."
+ "sha256": "a7b62effeee7dd1dfb0a4851396b8ba9867728f96bd9fca3ac79e00254b11ce9",
+ "notes": "Fixes the map: pictures now load. If you are recording a drive, send it first, then install."
 }
