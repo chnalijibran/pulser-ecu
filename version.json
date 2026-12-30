@@ -1,6 +1,6 @@
 {
- "version": "1.8",
+ "version": "1.9",
  "file": "PULSER-ECU-App.apk",
- "sha256": "4e27795126817525391fa9202d0e027ed3440099ee693f83fb8ad799c6d77586",
- "notes": "New: fuel average with fill-ups, a map that draws your route, and setup questions for each car. Cars are listed by brand, with a petrol/diesel filter."
+ "sha256": "f3a85dc8913563a89be06d0d082a4db3ed1e5bd08dd2907eb728011d09b61e2d",
+ "notes": "New: head-up display. Tap HUD on the Drive page and lay the phone flat on the dash to see your speed in the windscreen."
 }
