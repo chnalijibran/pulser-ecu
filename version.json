@@ -1,6 +1,6 @@
 {
- "version": "1.6",
+ "version": "1.7",
  "file": "PULSER-ECU-App.apk",
- "sha256": "82e4e6e8d95d87291f7b8553f5a2647614a314fdbe223f07b4e25a03902a5a74",
- "notes": "Checks for updates by itself."
+ "sha256": "fdf381a09ba1e26336bdef539b3fe0d80ee9b7b2c1dd5710c360359c5c1b880c",
+ "notes": "Boost, rail pressure, intercooler, fuel use and turbo vanes on newer diesels. Reads the car's own odometer. Faster gauges. Better Toyota gearbox check."
 }
