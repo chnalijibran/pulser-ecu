@@ -1,6 +1,6 @@
 {
- "version": "1.7",
+ "version": "1.8",
  "file": "PULSER-ECU-App.apk",
- "sha256": "fdf381a09ba1e26336bdef539b3fe0d80ee9b7b2c1dd5710c360359c5c1b880c",
- "notes": "Boost, rail pressure, intercooler, fuel use and turbo vanes on newer diesels. Reads the car's own odometer. Faster gauges. Better Toyota gearbox check."
+ "sha256": "4e27795126817525391fa9202d0e027ed3440099ee693f83fb8ad799c6d77586",
+ "notes": "New: fuel average with fill-ups, a map that draws your route, and setup questions for each car. Cars are listed by brand, with a petrol/diesel filter."
 }
