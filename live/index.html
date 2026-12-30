@@ -1,0 +1,287 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PULSER ECU live link</title><style>
+*{box-sizing:border-box}body{margin:0;background:#0B0D0E;color:#F3F1EA;font:18px/1.45 system-ui,sans-serif}main{max-width:900px;margin:0 auto;padding:24px}h1{font-size:28px;margin:0 0 4px}p{margin:0 0 14px;color:#9BA5A8}
+button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:12px 20px;background:#232A2D;color:#F3F1EA;cursor:pointer}button.p{background:#FF9A1F;color:#0B0D0E}button:disabled{opacity:.45;cursor:default}.row{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 16px}
+#say{background:#171B1D;border-radius:12px;padding:20px;font-size:26px;font-weight:600;line-height:1.3;margin:0 0 16px}#st{color:#4FCB82}#st.b{color:#FF7A6B}table{width:100%;border-collapse:collapse}td{border-top:1px solid #2B3235;padding:6px 4px}td:last-child{text-align:right;font-variant-numeric:tabular-nums}pre{background:#171B1D;border-radius:10px;padding:12px;font-size:14px;max-height:260px;overflow:auto;white-space:pre-wrap}
+</style></head><body><main><h1>PULSER ECU live link</h1><p>Lets Claude read your car through this laptop. It only reads. It cannot clear codes or change anything.</p>
+<div id="say" role="status">Park, handbrake on, engine idling. Then press Connect and choose your OBD2 adapter.</div>
+<div class="row"><button id="go" class="p">Connect</button><button id="stop" disabled>Stop</button><button id="sv" disabled>Save the log</button></div><p id="st" role="status">Not connected</p><table id="tb"></table><h2 style="font-size:20px">Conversation</h2><pre id="lg"></pre></main><script>
+'use strict';
+/* ELM327 conversation + decoding + sensor scan. No screen code here. */
+function Elm(sendRaw) {
+  this.raw = sendRaw; this.buf = ''; this.cur = null; this.q = []; this.log = []; this.dead = false;
+}
+Elm.prototype.cmd = function (c, ms) {
+  var self = this;
+  return new Promise(function (ok, bad) { self.q.push({ c: c, ms: ms || 3000, ok: ok, bad: bad }); self.next(); });
+};
+Elm.prototype.next = function () {
+  if (this.cur || !this.q.length) return;
+  var self = this, j = this.cur = this.q.shift(); this.buf = '';
+  if (this.dead) { this.cur = null; j.bad(new Error('Not connected')); return this.next(); }
+  j.t = setTimeout(function () { self.done(new Error('The adapter did not reply to ' + j.c)); }, j.ms);
+  j.at = Date.now(); this.raw(j.c + '\r');
+};
+Elm.prototype.done = function (err) {
+  var j = this.cur; if (!j) return; clearTimeout(j.t); this.cur = null;
+  var r = this.buf.replace(/\0/g, '').replace(/>/g, '').split(/[\r\n]+/).map(function (s) { return s.trim(); })
+    .map(function (s) { return s.replace(/^SEARCHING[.\s]*/, '').replace(/^BUS ?INIT:?[.\s]*(OK)?/, '').trim(); })   /* some adapters glue the answer onto these */
+    .filter(function (s) { return s && s !== j.c; });
+  this.log.push(j.c === '0902' ? '0902 -> chassis number, left out on purpose (' + (Date.now() - j.at) + ' ms)' : j.c + ' -> ' + (err ? err.message + ' ' : '') + this.buf.replace(/[\r\n>\0]+/g, ' | ').replace(/^[ |]+|[ |]+$/g, '') + ' (' + (Date.now() - j.at) + ' ms)'); if (this.log.length > 400) this.log.splice(60, 1);
+  if (err) j.bad(err); else j.ok(r); this.next();
+};
+Elm.prototype.feed = function (s) { if (!this.cur) return; this.buf += s; if (this.buf.indexOf('>') >= 0) this.done(); };
+Elm.prototype.kill = function () { this.dead = true; if (this.cur) this.done(new Error('Not connected')); this.next(); };
+
+/* Turns reply lines into byte arrays. Handles one-line and multi-line ("00A / 0:.. / 1:..") replies, spaces or not. */
+function parseReply(lines) {
+  var out = [], multi = null, need = 0;
+  lines.forEach(function (l) {
+    l = l.replace(/\s/g, '').toUpperCase(); var m;
+    if (/^[0-9A-F]{3}$/.test(l)) { need = parseInt(l, 16); multi = ''; return; }
+    if ((m = /^([0-9A-F]):([0-9A-F]*)$/.exec(l))) { if (multi === null) multi = ''; multi += m[2]; return; }
+    if (/^7[0-9A-F]{2}0[1-7]([0-9A-F]{2})+$/.test(l)) l = l.slice(5);          /* address still shown in front */
+    if (/^([0-9A-F]{2})+$/.test(l)) out.push(l.match(/../g).map(function (h) { return parseInt(h, 16); }));
+  });
+  if (multi) { var b = (multi.match(/../g) || []).map(function (h) { return parseInt(h, 16); }); out.push(need ? b.slice(0, need) : b); }
+  return out;
+}
+function answer(lines, mode, pid) {
+  var p = parseReply(lines).filter(function (b) { return b[0] === mode + 0x40 && b[1] === pid; });
+  if (p.length) return p[0].slice(2);
+  /* older data lines with the 3-byte address left on */
+  p = parseReply(lines).filter(function (b) { return b.length > 6 && b[3] === mode + 0x40 && b[4] === pid; });
+  return p.length ? p[0].slice(5, -1) : null;
+}
+var HEX = function (n) { return (n < 16 ? '0' : '') + n.toString(16).toUpperCase(); };
+var hexs = function (a) { return a.map(HEX).join(' '); };
+
+/* Standard readings. key, name, unit, bytes needed, formula */
+var PIDS = {
+  0x04: ['load', 'Engine load', '%', 1, function (d) { return d[0] / 2.55; }],
+  0x05: ['coolant', 'Coolant temperature', '°C', 1, function (d) { return d[0] - 40; }],
+  0x0A: ['fuelp', 'Fuel supply pressure', 'kPa', 1, function (d) { return d[0] * 3; }],
+  0x0B: ['map', 'Manifold pressure', 'kPa', 1, function (d) { return d[0]; }],
+  0x0C: ['rpm', 'Engine speed', 'rpm', 2, function (d) { return (d[0] * 256 + d[1]) / 4; }],
+  0x0D: ['speed', 'Road speed', 'km/h', 1, function (d) { return d[0]; }],
+  0x0F: ['iat', 'Intake air temperature', '°C', 1, function (d) { return d[0] - 40; }],
+  0x10: ['maf', 'Air flow', 'g/s', 2, function (d) { return (d[0] * 256 + d[1]) / 100; }],
+  0x11: ['throttle', 'Throttle position', '%', 1, function (d) { return d[0] / 2.55; }],
+  0x1F: ['runtime', 'Time since engine start', 's', 2, function (d) { return d[0] * 256 + d[1]; }],
+  0x21: ['mildist', 'Distance with warning light on', 'km', 2, function (d) { return d[0] * 256 + d[1]; }],
+  0x23: ['rail', 'Fuel rail pressure', 'bar', 2, function (d) { return (d[0] * 256 + d[1]) / 10; }],
+  0x2C: ['egrc', 'EGR commanded', '%', 1, function (d) { return d[0] / 2.55; }],
+  0x2D: ['egre', 'EGR error', '%', 1, function (d) { return (d[0] - 128) / 1.28; }],
+  0x2F: ['fuel', 'Fuel level', '%', 1, function (d) { return d[0] / 2.55; }],
+  0x31: ['clrdist', 'Distance since codes cleared', 'km', 2, function (d) { return d[0] * 256 + d[1]; }],
+  0x33: ['baro', 'Outside air pressure', 'kPa', 1, function (d) { return d[0]; }],
+  0x3C: ['cat1', 'Exhaust catalyst temperature', '°C', 2, function (d) { return (d[0] * 256 + d[1]) / 10 - 40; }],
+  0x42: ['batt', 'Battery voltage', 'V', 2, function (d) { return (d[0] * 256 + d[1]) / 1000; }],
+  0x46: ['amb', 'Outside temperature', '°C', 1, function (d) { return d[0] - 40; }],
+  0x49: ['pedal', 'Accelerator pedal', '%', 1, function (d) { return d[0] / 2.55; }],
+  0x5C: ['oil', 'Engine oil temperature', '°C', 1, function (d) { return d[0] - 40; }],
+  0x5E: ['fuelrate', 'Fuel use', 'L/h', 2, function (d) { return (d[0] * 256 + d[1]) / 20; }],
+  0x1C: ['obdstd', 'OBD standard', '', 1, function (d) { return d[0]; }],
+  0x30: ['warmups', 'Warm-ups since codes cleared', '', 1, function (d) { return d[0]; }],
+  0x4A: ['pedal2', 'Accelerator pedal, 2nd sensor', '%', 1, function (d) { return d[0] / 2.55; }],
+  0x4D: ['miltime', 'Time with warning light on', 'min', 2, function (d) { return d[0] * 256 + d[1]; }],
+  0x4E: ['clrtime', 'Time since codes cleared', 'min', 2, function (d) { return d[0] * 256 + d[1]; }],
+  0x5D: ['timing', 'Injection timing', '°', 2, function (d) { return (d[0] * 256 + d[1]) / 128 - 210; }],
+  0xA6: ['odo', 'Odometer', 'km', 4, function (d) { return (d[0] * 16777216 + d[1] * 65536 + d[2] * 256 + d[3]) / 10; }]
+};
+/* Newer diesels pack several readings into one reply; the first byte says which are fitted. key: [name, unit, value] */
+var W = function (d, i) { return d[i] * 256 + d[i + 1]; };
+var EXT = {
+  0x69: function (d) { return { egr: [1, 'EGR commanded', '%', d[1] / 2.55], egra: [2, 'EGR actual', '%', d[2] / 2.55] }; },
+  0x6A: function (d) { return { iac: [1, 'Intake flap commanded', '%', d[1] / 2.55], iap: [2, 'Intake flap position', '%', d[2] / 2.55] }; },
+  0x6D: function (d) { return { railt: [1, 'Fuel rail pressure, target', 'bar', W(d, 1) / 10], rail: [2, 'Fuel rail pressure', 'bar', W(d, 3) / 10] }; },
+  0x70: function (d) { return { mapt: [1, 'Manifold pressure, target', 'kPa', W(d, 1) / 32] }; },
+  0x71: function (d) { return { vgtt: [1, 'Turbo vanes commanded', '%', d[1] / 2.55], vgt: [2, 'Turbo vanes position', '%', d[2] / 2.55] }; },
+  0x77: function (d) { return { cool2: [1, 'Air after intercooler', '°C', d[1] - 40] }; },
+  0x87: function (d) { return { map: [1, 'Manifold pressure', 'kPa', W(d, 1) / 32] }; }
+}, EXTLEN = { 0x69: 7, 0x6A: 5, 0x6D: 11, 0x70: 10, 0x71: 6, 0x77: 5, 0x87: 5 };
+/* pid + data bytes -> {key: value}; diesel changes the litres sum */
+function values(pid, d, diesel) {
+  var o = {}, p = PIDS[pid], x, k; if (!d) return o;
+  if (EXT[pid]) { if (d.length >= Math.min(5, EXTLEN[pid])) { x = EXT[pid](d); for (k in x) if (d[0] & x[k][0] && isFinite(x[k][3])) o[k] = x[k][3]; } }
+  else if (pid === 0x9D) { if (d.length >= 2) o.fuelrate = W(d, 0) * .02 * 3600 / (diesel ? 835 : 745); }
+  else if (p && d.length >= p[3]) o[p[0]] = p[4](d);
+  return o;
+}
+/* readable lines for the report and the list on screen: [name, value, unit] */
+function describe(pid, d, diesel) {
+  var out = [], x, k; if (!d) return out;
+  if (pid === 1 && d.length >= 2) return [['Stored fault codes', d[0] & 127, ''], ['Engine warning light', d[0] & 128 ? 'ON' : 'off', '']];
+  if (pid === 0x51) return [['Fuel type', { 1: 'petrol', 4: 'diesel', 8: 'electric' }[d[0]] || 'type ' + d[0], '']];
+  if (EXT[pid]) { x = EXT[pid](d); for (k in x) if (d[0] & x[k][0] && isFinite(x[k][3])) out.push([x[k][1], x[k][3], x[k][2]]); return out; }
+  x = values(pid, d, diesel); for (k in x) out.push([PIDS[pid] ? PIDS[pid][1] : 'Fuel use', x[k], PIDS[pid] ? PIDS[pid][2] : 'L/h']); return out;
+}
+/* Several readings in one question (CAN only). Returns {pid: bytes}. */
+function readMany(elm, pids) {
+  return elm.cmd('01' + pids.map(HEX).join(''), 2500).then(function (r) {
+    var o = {}, b = parseReply(r).filter(function (x) { return x[0] === 0x41; })[0], i = 1;
+    while (b && i < b.length) { var p = b[i], n = pids.indexOf(p) < 0 ? 0 : PIDS[p] ? PIDS[p][3] : EXTLEN[p] || 0; if (!n || o[p] || i + n > b.length - 1) break; o[p] = b.slice(i + 1, i + 1 + n); i += n + 1; }
+    return o;
+  });
+}
+function readPid(elm, pid) {
+  return elm.cmd('01' + HEX(pid), 2500).then(function (r) {
+    var d = answer(r, 1, pid), p = PIDS[pid]; return { raw: d, value: d && p && d.length >= p[3] ? p[4](d) : null, text: r.join(' | ') };
+  });
+}
+function verdict(dpn) {
+  var n = String(dpn).replace(/^A/, '').charAt(0);
+  if (n === '6') return ['good', 'CAN 11-bit, 500 kbit/s', 'Also works with the PULSER gauge.'];
+  if (n === '7' || n === '8' || n === '9') return ['wait', 'CAN, protocol ' + n, 'The app works. The PULSER gauge does not support this type yet.'];
+  if (n === '3' || n === '4' || n === '5') return ['wait', 'K-line, protocol ' + n, 'The app works. The PULSER gauge does not support this type yet.'];
+  return ['wait', 'Unknown (' + dpn + ')', 'Not identified. Turn the ignition fully ON and try again.'];
+}
+var wait = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+var PROTO = { 0: 'automatic', 6: 'CAN', 5: 'KWP fast', 4: 'KWP slow', 3: 'ISO 9141', 7: 'CAN 29-bit', 8: 'CAN 250', 9: 'CAN 29-bit 250' };
+/* Tries every standard way of reaching the engine computer, then two known Toyota start-up sequences. Reads only. */
+async function setup(elm, say, hint) {
+  say = say || function () {}; var alive = 0, mute = 0, gone = function () { if (alive && ++mute >= 5) throw new Error('The adapter stopped replying. Unplug it, plug it back in, and try again.'); };
+  async function soft(c, ms) { try { var r = await elm.cmd(c, ms); alive++; mute = 0; return r; } catch (e) { if (elm.dead) throw e; gone(); return []; } }
+  /* after a timeout the adapter may still be busy: any key stops it, then its late answer is skipped */
+  async function settle() { await soft('ATI', 1500); await wait(150); await soft('ATI', 1500); }
+  async function basics() { await soft('ATE0'); await soft('ATL0'); await soft('ATS0'); await soft('ATH0'); await soft('ATAT1'); }
+  async function ask(c, ms) { try { var r = await elm.cmd(c, ms); mute = 0; return r; } catch (e) { if (elm.dead) throw e; gone(); await settle(); return ['no reply']; } }
+  await wait(300); say('Waking the adapter...'); await soft('ATZ', 6000); await wait(300); await basics();
+  if (!alive) { await wait(1000); await soft('ATZ', 6000); await basics(); }
+  if (!alive) throw new Error('The adapter connected but says nothing. Unplug it, plug it back in, close any other car app, and try again.');
+  var id = (await soft('ATI')).join(' '), volts = (await soft('ATRV')).join(' '), d = null, last = '', first, order = [0, 6, 5, 4, 3, 7, 8, 9], k, quick = /^[3-9]$/.test(hint) ? +hint : 0, n, toyota = false;
+  if (quick) order.unshift(quick);                       /* this car's usual connection first */
+  for (k = 0; k < order.length && !d; k++) {
+    say('Trying ' + PROTO[order[k]] + ' (' + (k + 1) + ' of 10)...'); await soft('ATSP' + order[k]);
+    for (n = 0; n < 2 && !d; n++) {
+      first = await ask('0100', order[k] === 0 ? 25000 : 12000); d = answer(first, 1, 0); if (d && d.length < 4) d = null;
+      if (!d) { last = first.join(' ') || 'no reply'; if (order[k] === 0 || (quick && k === 0)) break; await wait(300); }
+    }
+    if (!d) await soft('ATPC');
+  }
+  var INIT = [['ATIB96', 'ATIIA13', 'ATSH8113F1', 'ATSPA4', 'ATSW00'], ['ATIB96', 'ATIIA13', 'ATSH8213F0', 'ATSP4', 'ATSW00']];
+  for (k = 0; k < 2 && !d && !toyota; k++) {
+    say('Trying Toyota start-up (' + (k + 9) + ' of 10)...'); await soft('ATD'); await basics(); for (n = 0; n < INIT[k].length; n++) await soft(INIT[k][n]);
+    first = await ask('0100', 15000); d = answer(first, 1, 0); if (d && d.length < 4) d = null;
+    if (!d) { for (n = 0; n < 2 && !toyota; n++) toyota = !!answer(await ask('210' + n, 12000), 0x21, n); }
+    if (!d && !toyota) await soft('ATPC');
+  }
+  if (!d && !toyota) { var v = parseFloat(volts); throw new Error('The adapter works, but the car did not answer (' + last + ').' + (v > 0 && v < 11.5 ? ' Battery voltage reads low: ' + volts + '.' : '') + ' Check the ignition is fully ON, then send the connection report.'); }
+  var dpn = (await soft('ATDPN')).join('');
+  var info = { adapter: id, volts: volts, dpn: dpn, dp: (await soft('ATDP')).join(' '), can: /^A?[6789]/.test(dpn), toyota: toyota, verdict: verdict(dpn), supported: [] };
+  if (/^A?[68]/.test(dpn)) { await soft('ATSH7E0'); if (!answer(await ask('0100', 5000), 1, 0)) await soft('ATSH7DF'); }
+  say('Listing sensors...');
+  for (var base = 0; base <= 0xC0; base += 0x20) {
+    d = base ? answer(await ask('01' + HEX(base), 5000), 1, base) : d;
+    if (!d || d.length < 4) break;
+    for (var i = 0; i < 32; i++) if (d[i >> 3] >> (7 - (i & 7)) & 1) info.supported.push(base + i + 1);
+    if (!(d[3] & 1)) break;
+  }
+  info.supported = info.supported.filter(function (p) { return p % 0x20; });
+  return info;
+}
+/* Gearbox oil temperature where Toyota owners report it: block 82, pan then torque converter, each byte minus 40 */
+function gearbox(d) { return d && d.length >= 3 && d[0] - 40 > -30 && d[0] - 40 < 160 && d[2] - 40 > -30 && d[2] - 40 < 180 ? d[0] - 40 : null; }
+/* Newer Toyotas (about 2020 on) keep silent to the old blocks and answer at address 700 or 701 instead.
+   Which readings, and how to decode them: OBDb project (github.com/OBDb/Toyota-Fortuner). All of these only read. */
+var DID = { '1627': 2, '1074': 2 };
+async function newToyota(elm, hdr, asks) {
+  var out = {}, got, i, rx = (parseInt(hdr, 16) + 8).toString(16).toUpperCase();
+  try {
+    await elm.cmd('ATSH' + hdr); got = await elm.cmd('ATCRA' + rx); if (/\?/.test(got.join())) return out;
+    for (i = 0; i < asks.length; i++) { var r = await elm.cmd('22' + asks[i], 2500).catch(function (x) { if (elm.dead) throw x; return ['no reply']; }); out[asks[i]] = { text: r.join(' | '), d: did(r, asks[i]) }; }
+  } finally { if (!elm.dead) { await elm.cmd('ATSH7E0').catch(function () {}); await elm.cmd('ATCRA7E8').catch(function () {}); } }
+  return out;
+}
+function did(lines, id) { var h = parseInt(id.slice(0, 2), 16), l = parseInt(id.slice(2), 16), p = parseReply(lines).filter(function (b) { return b[0] === 0x62 && b[1] === h && b[2] === l; }); return p.length && p[0].length > 3 ? p[0].slice(3) : null; }
+function pan(d) { if (!d) return null; var t = d[0] + (d.length > 1 ? d[1] / 256 : 0) - 40; return t > -30 && t < 160 ? t : null; }
+function oilBar(d) { return d && d.length >= 2 ? (d[0] * 256 + d[1]) / 1280 : null; }
+/* Asks every Toyota data block (service 21, read-only) on engine and gearbox computers. */
+async function toyotaScan(elm, info, progress, stopped, trail) {
+  trail = trail || [];
+  var found = {}, can = /^A?[68]/.test(info.dpn); if (!can && !/^A?[345]/.test(info.dpn)) return found;
+  var ecus = can ? ['7E0', '7E1'] : ['K'];
+  try {
+    if (can) for (var n = 0; n < 2; n++) { var nh = n ? '701' : '700'; progress(0, 'Asking the newer Toyota address ' + nh);
+      var nt = await newToyota(elm, nh, n ? ['1627', '1628', '1AAA'] : ['1627', '1628', '1638', '1AAA', '1621', '1620', '1074', '1041', '1105', '1F5C', '1F0C', '1F0D', '1F46']);
+      Object.keys(nt).forEach(function (k) { trail.push(nh + ' 22' + k + ' -> ' + nt[k].text); if (nt[k].d) found[nh + ':' + k] = nt[k].d; }); if (stopped()) return found; }
+    for (var e = 0; e < ecus.length; e++) {
+      if (can) { await elm.cmd('ATSH' + ecus[e]); await elm.cmd('ATCRA' + (e ? '7E9' : '7E8')); await elm.cmd('ATST32'); } var silent = 0, tally = {}, known = ['82', 'D9', '01', '00'];
+      if (can) for (var q = 0; q < known.length; q++) { var kr = await elm.cmd('21' + known[q], 5000).catch(function (x) { if (elm.dead) throw x; return ['no reply']; }); trail.push(ecus[e] + ' 21' + known[q] + ' -> ' + kr.join(' | ')); }
+      for (var p = 0; p < 256; p++) {
+        if (stopped()) return found;
+        progress((e * 256 + p) / (256 * ecus.length), 'Asking ' + (e ? 'gearbox' : 'engine') + ' computer, block ' + HEX(p));
+        var r = await elm.cmd('21' + HEX(p), 5000).catch(function (x) { if (elm.dead) throw x; return []; }), d = answer(r, 0x21, p);
+        if (d) found[ecus[e] + ':' + HEX(p)] = d;
+        var kind = d ? 'data' : (r.join(' ') || 'no reply').slice(0, 12).replace(/^(7F21)..$/, '$1xx'); tally[kind] = (tally[kind] || 0) + 1;
+        silent = !r.length || /NO DATA|ERROR|\?/.test(r.join()) ? silent + 1 : 0;
+        if (can && silent >= (e ? 60 : 24) && !Object.keys(found).some(function (k) { return k.indexOf(ecus[e]) === 0; })) break;   /* total silence: this computer does not use these blocks */
+      }
+      trail.push(ecus[e] + ' summary: ' + JSON.stringify(tally));
+    }
+  } finally { if (can && !elm.dead) { await elm.cmd('ATSH7E0').catch(function () {}); await elm.cmd('ATCRA7E8').catch(function () {}); await elm.cmd('ATST19').catch(function () {}); } }
+  return found;
+}
+/* Which bytes could be a gearbox temperature: plausible in both scans, and warmer in the hot one. */
+function tempCandidates(cold, hot) {
+  var out = [];
+  Object.keys(hot).forEach(function (k) {
+    var a = cold && cold[k], b = hot[k];
+    b.forEach(function (v, i) {
+      var h = v - 40, c = a && a.length > i ? a[i] - 40 : null;
+      if (h >= 40 && h <= 130 && c !== null && c >= 5 && c <= 70 && h - c >= 15) out.push({ k: k, how: 'byte ' + (i + 1) + ' minus 40', cold: c, hot: h });
+      if (i + 1 < b.length) {
+        var f = function (x) { return ((x[i] * 256 + x[i + 1]) * 3 / 77 - 400) / 10; };
+        h = f(b); c = a && a.length > i + 1 ? f(a) : null;
+        if (h >= 40 && h <= 130 && c !== null && c >= 5 && c <= 70 && h - c >= 15) out.push({ k: k, how: 'bytes ' + (i + 1) + '-' + (i + 2) + ' x3/77, minus 400, /10', cold: Math.round(c), hot: Math.round(h) });
+      }
+    });
+  });
+  /* D9 and 82 on the gearbox computer are the published Toyota gearbox-temperature blocks: list them first */
+  var rank = function (x) { return /:D9$/.test(x.k) ? 0 : /:82$/.test(x.k) ? 1 : /^7E1/.test(x.k) ? 2 : 3; };
+  return out.sort(function (x, y) { return rank(x) - rank(y); });
+}
+/* works even when nothing connected */
+/* logs kept by older versions may still hold the chassis number */
+function clean(log) { return log.map(function (l) { return /^0902 ->/.test(l) ? '0902 -> chassis number, left out on purpose' : l; }); }
+function connReport(head, log) { log = clean(log); return ['PULSER ECU CONNECTION REPORT'].concat(head, ['', 'CONVERSATION WITH THE ADAPTER'], log.length ? log : ['nothing was exchanged']).join('\n'); }
+function report(info, std, scans, phone, notes, car, diesel, trail) {
+  var L = ['PULSER ECU REPORT', 'Car: ' + (car || 'unknown'), 'Phone: ' + phone, 'Adapter: ' + info.adapter, 'Voltage: ' + (info.volts || '?'), 'Protocol: ' + info.dp + ' [' + info.dpn + ']', 'Result: ' + info.verdict[1] + ' - ' + info.verdict[2], '',
+    'STANDARD READINGS (' + info.supported.length + ' offered)'];
+  std.forEach(function (s) { var t = describe(s.pid, s.raw, diesel).map(function (x) { return x[0] + ' = ' + (typeof x[1] === 'number' ? Math.round(x[1] * 100) / 100 : x[1]) + (x[2] ? ' ' + x[2] : ''); }).join(', '); L.push('01' + HEX(s.pid) + '  ' + (t || '(other)') + '  [' + (s.raw ? hexs(s.raw) : 'no reply') + ']'); });
+  if (trail && trail.length) L.push('', 'GEARBOX AND TOYOTA CHECK'); (trail || []).forEach(function (t) { L.push(t); });
+  scans.forEach(function (s) { L.push('', 'TOYOTA BLOCKS - ' + s.label + ' (' + s.when + ')' + (s.complete ? '' : ' INCOMPLETE')); var ks = Object.keys(s.data); if (!ks.length) L.push('none found'); ks.forEach(function (k) { L.push(k + '  ' + hexs(s.data[k])); }); });
+  var c = scans[0], h = scans[1]; if (c && h) { L.push('', 'POSSIBLE TEMPERATURES (cold -> hot)'); tempCandidates(c.data, h.data).forEach(function (t) { L.push(t.k + ' ' + t.how + ': ' + t.cold + ' -> ' + t.hot + ' C'); }); }
+  if (notes) notes = clean(notes);
+  if (notes && notes.length) L.push('', 'START OF THE CONVERSATION', notes.slice(0, 40).join('\n'), '', 'LAST MESSAGES', notes.slice(-15).join('\n'));
+  return L.join('\n');
+}
+if (typeof module !== 'undefined') module.exports = { newToyota: newToyota, pan: pan, oilBar: oilBar, values: values, describe: describe, readMany: readMany, gearbox: gearbox, Elm: Elm, parseReply: parseReply, answer: answer, setup: setup, connReport: connReport, readPid: readPid, toyotaScan: toyotaScan, tempCandidates: tempCandidates, report: report, verdict: verdict, PIDS: PIDS, HEX: HEX };
+
+</script><script>
+'use strict';
+var $=function(i){return document.getElementById(i)},port=null,wr=null,elm=null,info=null,LOG=[],T0=0;
+/* Only questions that read. Everything else is refused here, whoever asks. */
+var OK=/^(01([0-9A-F]{2}){1,6}|09[0-9A-F]{2}|21[0-9A-F]{2}|22([0-9A-F]{4}){1,3}|3E00|AT(Z|I|RV|DP|DPN|PC|D|E0|L0|S0|H[01]|AT[012]|ST[0-9A-F]{2}|SP[0-9A]|SH[0-9A-F]{3}|SH[0-9A-F]{6}|CRA[0-9A-F]{3}|AR|IIA13|IB10|KW[01]|FI|SI|SW[0-9A-F]{2}|AL|WS))$/;
+function status(t,bad){$('st').textContent=t;$('st').className=bad?'b':''}
+function log(t){LOG.push(((Date.now()-T0)/1000).toFixed(1)+' '+t);if(LOG.length>20000)LOG.shift();$('lg').textContent=LOG.slice(-14).join('\n')}
+function guard(e){var c=e.cmd.bind(e);e.cmd=function(q,ms){q=String(q).replace(/\s/g,'').toUpperCase();if(!OK.test(q)){log('REFUSED '+q);return Promise.reject(new Error('Refused: this page only reads'))}return c(q,ms).then(function(r){log(q==='0902'?'0902 -> chassis number, left out on purpose':q+' -> '+r.join(' | '));return r},function(x){log(q+' -> '+x.message);throw x})};return e}
+async function connect(){$('go').disabled=true;try{port=await navigator.serial.requestPort();status('Opening the adapter...');await port.open({baudRate:38400});T0=Date.now();wr=port.writable.getWriter();var enc=new TextEncoder(),dec=new TextDecoder('latin1');
+  elm=guard(new Elm(function(s){wr.write(enc.encode(s)).catch(function(x){lost(x.message)})}));(async function(){try{var rd=port.readable.getReader();for(;;){var r=await rd.read();if(r.done)break;elm.feed(dec.decode(r.value))}lost('closed')}catch(x){lost(x.message)}})();
+  info=await setup(elm,status);status('Connected: '+info.dp+', '+info.supported.length+' standard sensors');$('say').textContent='Connected. Leave this page open and tell Claude you are ready.';$('stop').disabled=$('sv').disabled=false}
+  catch(x){status(x.name==='NotFoundError'?'No adapter was chosen. Pair it in the Mac\'s Bluetooth settings first, then press Connect.':'Not connected: '+x.message,true);if(elm)elm.kill();elm=null;try{if(wr)wr.releaseLock();if(port)await port.close()}catch(e){}port=wr=null;$('go').disabled=false}}
+function lost(m){if(!elm)return;elm.kill();elm=null;LIVE.on=false;status('Connection lost: '+m+'. Reload the page and connect again.',true)}
+$('go').onclick=connect;$('stop').onclick=function(){LIVE.stop=true;LIVE.on=false;$('say').textContent='Stopped. Nothing more is being asked.'};
+$('sv').onclick=function(){var a=document.createElement('a');a.href=URL.createObjectURL(new Blob([LOG.join('\n')],{type:'text/plain'}));a.download='pulser-ecu-live.txt';a.click()};
+if(!('serial'in navigator)){status('Open this page in Chrome on a laptop.',true);$('go').disabled=true}
+/* what Claude uses */
+var LIVE={on:false,stop:false,found:{},watch:[],busy:''};
+function say(t){$('say').textContent=t}
+async function at(hdr,rx,fast){await elm.cmd('ATSH'+hdr);await elm.cmd('ATCRA'+rx);await elm.cmd(fast?'ATST19':'ATST32')}
+/* one question on one computer: raw data bytes after the echo, or the refusal text */
+async function ask(q,ms){var r=await elm.cmd(q,ms||2500),m=parseInt(q.slice(0,2),16),n=q.slice(0,2)==='22'?2:1,want=q.slice(2,2+n*2).match(/../g).map(function(h){return parseInt(h,16)}),p=parseReply(r).filter(function(b){return b[0]===m+0x40&&want.every(function(w,i){return b[i+1]===w})});return p.length?p[0].slice(1+n):null}
+/* runs in the background; look at LIVE.found and LIVE.busy */
+async function sweep(hdr,rx,mode,from,to){LIVE.stop=false;var dead=0,n=0;try{await at(hdr,rx,true);for(var i=from;i<=to&&!LIVE.stop&&elm;i++){var id=(mode==='22'?('000'+i.toString(16)).slice(-4):('0'+i.toString(16)).slice(-2)).toUpperCase();LIVE.busy=hdr+' '+mode+id;if(i%8===0)status('Looking for readings: '+LIVE.busy+', found '+Object.keys(LIVE.found).length);var d=null;try{d=await ask(mode+id);dead=0}catch(x){if(++dead>4)throw x}if(d){LIVE.found[hdr+':'+mode+id]=d;n++}}}catch(x){LIVE.err=x.message}LIVE.busy='';status('Finished '+hdr+' '+mode+', '+n+' answered')}
+/* list: [[hdr,rx,'221627','name'],...]; samples go to LIVE.rows as [seconds,key,bytes...] */
+async function watch(list,secs){LIVE.stop=false;LIVE.on=true;LIVE.rows=LIVE.rows||[];var cur='',end=Date.now()+secs*1000,vals={};try{while(LIVE.on&&elm&&Date.now()<end)for(var i=0;i<list.length&&LIVE.on;i++){var l=list[i];if(cur!==l[0]){await at(l[0],l[1],true);cur=l[0]}var d=await ask(l[2]).catch(function(){return null});if(d){LIVE.rows.push([+((Date.now()-T0)/1000).toFixed(1),l[0]+':'+l[2]].concat(d));vals[(l[3]||l[0]+' '+l[2])]=d}
+  $('tb').textContent='';Object.keys(vals).forEach(function(k){var t=$('tb').insertRow();t.insertCell().textContent=k;t.insertCell().textContent=hexs(vals[k])})}}catch(x){LIVE.err=x.message}LIVE.on=false}
+</script></body></html>
