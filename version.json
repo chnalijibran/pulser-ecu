@@ -1,6 +1,6 @@
 {
- "version": "1.9",
+ "version": "2.0",
  "file": "PULSER-ECU-App.apk",
- "sha256": "f3a85dc8913563a89be06d0d082a4db3ed1e5bd08dd2907eb728011d09b61e2d",
- "notes": "New: head-up display. Tap HUD on the Drive page and lay the phone flat on the dash to see your speed in the windscreen."
+ "sha256": "7a586577eb06fcf1b143c04b8e52d54228299f8b49cea30d2507ba9a82ee9b73",
+ "notes": "Looks for gearbox temperature and oil pressure on newer Toyotas such as the 2022 Fortuner. Reports no longer contain the chassis number. Shorter scans."
 }
