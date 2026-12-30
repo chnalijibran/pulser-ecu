@@ -1,6 +1,6 @@
 {
- "version": "2.1",
+ "version": "2.2",
  "file": "PULSER-ECU-App.apk",
- "sha256": "a7b62effeee7dd1dfb0a4851396b8ba9867728f96bd9fca3ac79e00254b11ce9",
- "notes": "Fixes the map: pictures now load. If you are recording a drive, send it first, then install."
+ "sha256": "07d64a4b36216f57a331b28c530f2b2cd547b331c5c30f2f0253a47336e0bf87",
+ "notes": "Directions inside PULSER: search on the Map, follow the turns by voice, and see them in the HUD. Can also show Google Maps' live directions."
 }

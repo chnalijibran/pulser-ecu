@@ -9,3 +9,5 @@ Already installed? Open the app. It checks this page and shows an **Install upda
 Test version. Set it up while parked, and never rely on it for safety.
 
 Toyota gearbox and oil pressure details come from the [OBDb project](https://github.com/OBDb/Toyota-Fortuner). Maps © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
+
+Place search by [Nominatim](https://operations.osmfoundation.org/policies/nominatim/), routes by the [OSRM](https://project-osrm.org) demo service. Both are for light testing only.
